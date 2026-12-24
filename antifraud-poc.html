@@ -149,6 +149,14 @@ function summarizePayload(data) {
 
 // ---- баннер f-011: происхождение страницы + доступность приватного хендлера
 function f011Banner() {
+  const envOk = typeof PUB() !== 'undefined' || typeof window.AndroidPerf !== 'undefined';
+  if (!envOk) {
+    setBanner('f011-banner', 'gray',
+      `⚠️ <b>СРЕДА НЕ ПОДТВЕРЖДЕНА</b>: WebViewHandler и AndroidPerf отсутствуют — это НЕ webapp-webview MAX ` +
+      `(страница открыта в браузере / не через Web App кнопку бота / не на Android — iOS и десктоп используют другой бридж). ` +
+      `Результаты ниже НЕ валидны как тест authz. Открой страницу из MAX Android через Web App кнопку бота.`);
+    return;
+  }
   const has = typeof PRIV() !== 'undefined';
   if (!has) {
     setBanner('f011-banner', 'green',
@@ -167,6 +175,7 @@ function f011Banner() {
 function t1() {
   const info = {
     origin: location.origin,
+    ua: navigator.userAgent.slice(0, 140),
     PrivateWebViewHandler: typeof PRIV(),
     WebViewHandler: typeof PUB(),
     AndroidPerf: typeof window.AndroidPerf,
