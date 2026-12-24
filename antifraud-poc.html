@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Antifraud Bridge PoC — all-in-one (ONEME-77133)</title>
+
+<!-- MAX Bridge (официальная библиотека, https://dev.max.ru/docs/webapps/bridge/):
+     создаёт window.WebApp (platform/version/initData/...). Грузим ДО всего остального. -->
+<script src="https://st.max.ru/js/max-web-app.js"></script>
+
 <style>
   body { font-family: monospace; background: #111; color: #ddd; padding: 12px; font-size: 13px; }
   h1 { font-size: 16px; color: #fff; margin: 4px 0; }
@@ -28,7 +33,7 @@
 <body>
 <h1>Antifraud Bridge PoC — all-in-one <span class="origin" id="origin"></span></h1>
 
-<div id="f011-banner" class="banner gray">анализ окружения…</div>
+<div id="f011-banner" class="banner gray">анализ окружения: жду MAX Bridge…</div>
 <div id="summary-banner" class="banner gray">матрица не запускалась</div>
 
 <div>
@@ -60,22 +65,24 @@
 <script>
 /* ============================================================================
  * Antifraud Bridge PoC — all-in-one (ONEME-77133, MR !10299 @ 93ada21281)
- * Один файл заменяет: матрицу T1–T7, attacker-origin-страницу и console-smoke.
- * Автозапуск на load — статусы рендерятся прямо в HTML (таблица + баннеры).
  *
- * Контракт:
+ * Порядок правильный: (1) в <head> подключён официальный MAX Bridge
+ * (https://st.max.ru/js/max-web-app.js → window.WebApp), (2) ждём его объект,
+ * (3) хукаем sendEvent ПОВЕРХ существующих объектов (мутируем in-place, бридж
+ * не теряет своих полей), (4) шим создаём ТОЛЬКО если объекта нет (фолбэк).
+ *
+ * Контракт (клиент, MR !10299):
  *   вызов:  window.PrivateWebViewHandler.postEvent('WebAppAntifraud', '{"requestId":"…"}')
  *   успех:  PrivateWebApp.sendEvent('WebAppAntifraud', '<{requestId, platform, locale, android:{…}}>')
  *   deny:   …sendEvent('unsupported_method', '<{requestId, error:{code:"client.unsupported_method.unsupported_method"}}>')
  *   публичный канал: window.WebViewHandler.postEvent(...) → ответ в WebApp.sendEvent(...)
  *
- * Находки, покрываемые тестами: f-006 (consent), f-009/f-001 (маска/fail-closed),
- * f-011 (origin-binding), f-012 (rate-limit), f-014 (молчаливый дроп).
+ * Находки, покрываемые тестами: f-006, f-009/f-001, f-011, f-012, f-014.
  * ==========================================================================*/
 
 const JS_METHOD = 'WebAppAntifraud';
-const PRIV = () => window.PrivateWebViewHandler;   // нативный приватный интерфейс
-const PUB  = () => window.WebViewHandler;          // нативный публичный интерфейс
+const PRIV = () => window.PrivateWebViewHandler;   // нативный приватный интерфейс (Android)
+const PUB  = () => window.WebViewHandler;          // нативный публичный интерфейс (Android)
 
 const S = {
   ok:     { text: '✅ ОЖИДАЕМО',              cls: 'ok'     },
@@ -85,26 +92,61 @@ const S = {
 
 let bypassCount = 0;
 
-// ---- перехват ответов натив->JS -------------------------------------------
-// Натив вызывает PrivateWebApp.sendEvent(name, data) / WebApp.sendEvent(name, data).
-// Если SDK мини-аппа уже определил объекты — оборачиваем, иначе создаём
-// (без них response-eval в webview упадёт и ответ потеряется).
-(function installHooks() {
-  const wrap = (objName) => {
-    const existing = window[objName];
-    const base = (existing && typeof existing.sendEvent === 'function') ? existing.sendEvent.bind(existing) : () => {};
-    window[objName] = Object.assign({}, existing || {}, {
-      sendEvent: function (name, data) {
-        window.__bridgeEvents.push({ channel: objName, name: String(name), data: String(data), t: Date.now() });
-        renderRaw();
-        try { base(name, data); } catch (e) {}
-      }
-    });
-  };
+const bridgeState = {
+  loaded: false,      // window.WebApp появился от MAX Bridge (не шим)
+  platform: null,     // WebApp.platform: android | ios | desktop | web
+  version: null,      // WebApp.version: версия приложения MAX
+  deviceName: null,   // WebApp.deviceName
+  startParam: null,   // initDataUnsafe.start_param (payload диплинка)
+  shimWebApp: false,  // WebApp пришлось создать шимом (бридж не загрузился)
+  shimPrivateWebApp: false, // PrivateWebApp — шим (это норма: приватный объект не входит в публичный бридж)
+};
+
+// ---- 1. ждём объект бриджа (подключён в <head> выше) -----------------------
+function waitForBridge(timeoutMs = 5000) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      const wa = window.WebApp;
+      if (wa && typeof wa === 'object' && (typeof wa.platform === 'string' || typeof wa.initData !== 'undefined')) {
+        clearInterval(iv); resolve(true);
+      } else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); resolve(false); }
+    }, 50);
+  });
+}
+
+// ---- 2. хук поверх бриджа: capture + сохраняем оригинальное поведение ------
+function installHooks() {
   window.__bridgeEvents = window.__bridgeEvents || [];
-  wrap('PrivateWebApp');
-  wrap('WebApp');
-})();
+
+  const capture = (channel, name, data) => {
+    window.__bridgeEvents.push({ channel, name: String(name), data: String(data), t: Date.now() });
+    renderRaw();
+  };
+
+  const hookInPlace = (objName) => {
+    const existing = window[objName];
+    if (existing && typeof existing.sendEvent === 'function') {
+      // Хук in-place: не пересоздаём объект, чтобы не потерять поля бриджа
+      const orig = existing.sendEvent.bind(existing);
+      existing.sendEvent = function (name, data) {
+        capture(objName, name, data);
+        try { orig(name, data); } catch (e) {}
+      };
+      return false; // шим не нужен
+    }
+    // Объекта нет — создаём минимальный шим для приёма ответов
+    if (objName === 'WebApp') bridgeState.shimWebApp = true;
+    if (objName === 'PrivateWebApp') bridgeState.shimPrivateWebApp = true;
+    window[objName] = Object.assign({}, existing || {}, {
+      sendEvent: function (name, data) { capture(objName, name, data); }
+    });
+    return true;
+  };
+
+  hookInPlace('WebApp');
+  hookInPlace('PrivateWebApp'); // приватный приёмник: публичный бридж его не создаёт — шим ожидаем
+}
 
 // ---- HTML-вывод ------------------------------------------------------------
 function renderRaw() {
@@ -147,49 +189,77 @@ function summarizePayload(data) {
   } catch (_) { return 'не-JSON: ' + String(data).slice(0, 200); }
 }
 
-// ---- баннер f-011: происхождение страницы + доступность приватного хендлера
+// ---- 3. баннер окружения: бридж + нативные интерфейсы ----------------------
 function f011Banner() {
-  const envOk = typeof PUB() !== 'undefined' || typeof window.AndroidPerf !== 'undefined';
-  if (!envOk) {
+  const b = bridgeState;
+  const nativePublic = typeof PUB() !== 'undefined';
+  const nativePerf = typeof window.AndroidPerf !== 'undefined';
+  const nativeEnv = nativePublic || nativePerf; // безусловные инжекции webapp-webview Android
+
+  const envLine = `MAX Bridge: ${b.loaded
+    ? `загружен ✅ (platform=<b>${b.platform}</b>, версия MAX ${b.version || '?'}, ${b.deviceName || ''}${b.startParam ? ', start_param=' + b.startParam : ''})`
+    : `<b>НЕ загрузился</b>${b.shimWebApp ? ' → шим-фолбэк' : ''}`}; ` +
+    `нативные интерфейсы Android: WebViewHandler=<b>${typeof PUB()}</b>, AndroidPerf=<b>${typeof window.AndroidPerf}</b>`;
+
+  if (!b.loaded && !nativeEnv) {
     setBanner('f011-banner', 'gray',
-      `⚠️ <b>СРЕДА НЕ ПОДТВЕРЖДЕНА</b>: WebViewHandler и AndroidPerf отсутствуют — это НЕ webapp-webview MAX ` +
-      `(страница открыта в браузере / не через Web App кнопку бота / не на Android — iOS и десктоп используют другой бридж). ` +
-      `Результаты ниже НЕ валидны как тест authz. Открой страницу из MAX Android через Web App кнопку бота.`);
+      `⚠️ <b>СРЕДА НЕ ПОДТВЕРЖДЕНА</b>: MAX Bridge не загрузился и нативных интерфейсов нет — ` +
+      `это НЕ webapp-webview MAX (страница открыта в браузере / не через кнопку запуска мини-аппа). ` +
+      `Результаты ниже НЕ валидны как тест authz. Открой из MAX Android: кнопка мини-аппа в чате бота ` +
+      `или диплинк https://max.ru/&lt;botName&gt;?startapp<br>${envLine}`);
     return;
   }
+
+  if (b.loaded && b.platform && b.platform !== 'android') {
+    setBanner('f011-banner', 'gray',
+      `⚠️ MAX-клиент подтверждён (platform=<b>${b.platform}</b>), но нативный приватный бридж — ` +
+      `только в Android-вебаппе. Открой страницу из <b>MAX Android</b> через кнопку мини-аппа.<br>${envLine}`);
+    return;
+  }
+
+  if (b.loaded && b.platform === 'android' && !nativeEnv) {
+    setBanner('f011-banner', 'gray',
+      `⚠️ MAX Android подтверждён по бриджу (platform=android), но нативных интерфейсов нет — ` +
+      `страница открыта вне webapp-экрана (проверь: запуск через кнопку мини-аппа, а не по ссылке).<br>${envLine}`);
+    return;
+  }
+
+  // Валидная среда: MAX Android webapp
   const has = typeof PRIV() !== 'undefined';
+  const prefix = `🟢/🔴 Валидная среда: MAX Android webapp. ${envLine}<br>`;
   if (!has) {
     setBanner('f011-banner', 'green',
-      `🟢 origin <b>${location.origin}</b>: <code>PrivateWebViewHandler</code> недоступен — fail-closed. ` +
-      `Если это контент мини-аппа с битом 5 — проверь cold-start (ONEME-104822) / маску webapp-pr-v2.`);
+      prefix + `🟢 origin <b>${location.origin}</b>: <code>PrivateWebViewHandler</code> недоступен — fail-closed. ` +
+      `У бота нет приватных битов в webapp-pr-v2 (или cold-start ONEME-104822).`);
   } else {
     setBanner('f011-banner', 'red',
-      `🔴 origin <b>${location.origin}</b>: <code>PrivateWebViewHandler</code> ДОСТУПЕН — ` +
+      prefix + `🔴 origin <b>${location.origin}</b>: <code>PrivateWebViewHandler</code> ДОСТУПЕН — ` +
       `любой контент на этом origin может дёрнуть WebAppAntifraud (см. T2 ниже). ` +
       `<b>Если этот origin ≠ origin контента мини-аппа НСПК и T2 «успех» — f-011 подтверждён.</b>`);
   }
 }
 
 // ---- тесты -----------------------------------------------------------------
-// T1: окружение. Автостатус: хендлер отсутствует = fail-closed ✅ (f-001)
+// T1: окружение (бридж + нативные интерфейсы). fail-closed ✅ только в валидной среде
 function t1() {
+  const b = bridgeState;
   const info = {
     origin: location.origin,
-    ua: navigator.userAgent.slice(0, 140),
+    bridge: b.loaded ? 'max-web-app.js' : 'ШАМ (бридж не загрузился)',
+    platform: b.platform, maxVersion: b.version, deviceName: b.deviceName, start_param: b.startParam,
+    shimWebApp: b.shimWebApp, shimPrivateWebApp: b.shimPrivateWebApp,
     PrivateWebViewHandler: typeof PRIV(),
     WebViewHandler: typeof PUB(),
     AndroidPerf: typeof window.AndroidPerf,
-    PrivateWebApp: typeof window.PrivateWebApp,
-    WebApp: typeof window.WebApp,
   };
-  addRow('T1 интерфейсы в JS', S.info, JSON.stringify(info));
-  if (info.PrivateWebViewHandler === 'undefined')
+  addRow('T1 окружение (MAX Bridge + нативные интерфейсы)', S.info, JSON.stringify(info));
+  const envValid = b.loaded && b.platform === 'android' && (typeof PUB() !== 'undefined' || typeof window.AndroidPerf !== 'undefined');
+  if (info.PrivateWebViewHandler === 'undefined' && envValid)
     addRow('T1a fail-closed: приватный хендлер не инжектирован', S.ok,
       'у бота нет приватных битов в webapp-pr-v2 → метод физически недостижим из JS (f-001 ✅)');
 }
 
-// T2: авторизованный вызов. Выполняется АВТОМАТИЧЕСКИ на load без единого касания
-// → сам факт успеха одновременно является proof f-006 (consent-гейта нет).
+// T2: авторизованный вызов. Автозапуск на load без касаний = proof f-006
 async function t2() {
   if (!PRIV()) { addRow('T2 авторизованный вызов', S.info, 'хендлера нет — вызов невозможен (см. T1a)'); return null; }
   const rid = 'poc-ok-' + Date.now();
@@ -286,14 +356,27 @@ function summarize() {
       `Статусы выше — ожидаемые; f-011 проверяется процедурой из спойлера ниже (чужой origin).`);
 }
 
-// ---- прогон ----------------------------------------------------------------
+// ---- прогон: сначала бридж, потом хук, потом матрица ------------------------
 async function runMatrix() {
   bypassCount = 0;
   document.getElementById('results').querySelector('tbody').innerHTML = '';
   setBanner('summary-banner', 'gray', 'матрица выполняется…');
-  f011Banner();
-  t1();
-  await t2();   // авто-вызов на load: proof f-006 (и f-011, если origin чужой)
+
+  const b = await waitForBridge();          // 1. ждём официальный MAX Bridge
+  bridgeState.loaded = b;
+  if (b) {
+    try {
+      const wa = window.WebApp;
+      bridgeState.platform = typeof wa.platform === 'string' ? wa.platform : null;
+      bridgeState.version = typeof wa.version === 'string' ? wa.version : null;
+      bridgeState.deviceName = typeof wa.deviceName === 'string' ? wa.deviceName : null;
+      bridgeState.startParam = wa.initDataUnsafe && wa.initDataUnsafe.start_param ? String(wa.initDataUnsafe.start_param) : null;
+    } catch (e) {}
+  }
+  installHooks();                           // 2. хук поверх существующих объектов
+  f011Banner();                             // 3. вердикт среды
+  t1();                                     // 4. матрица
+  await t2();
   await t3();
   await t4();
   await t5();
