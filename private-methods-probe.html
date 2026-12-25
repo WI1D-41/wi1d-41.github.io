@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Private Methods Probe — фактическая маска бота (ONEME-77133)</title>
+
+<!-- MAX Bridge (официальная библиотека): создаёт window.WebApp до всего остального -->
+<script src="https://st.max.ru/js/max-web-app.js"></script>
+
+<style>
+  body { font-family: monospace; background: #111; color: #ddd; padding: 12px; font-size: 13px; }
+  h1 { font-size: 16px; color: #fff; margin: 4px 0; }
+  .origin { color: #7cf; }
+  .banner { padding: 10px; margin: 10px 0; border: 1px solid #555; font-size: 14px; }
+  .banner.green { background: #0f2410; border-color: #2c7; color: #8e8; }
+  .banner.red    { background: #2a0f0f; border-color: #c55; color: #f99; }
+  .banner.gray   { background: #1c1c22; border-color: #667; color: #cc9; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+  td, th { border: 1px solid #444; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #222; }
+  .ok     { color: #6d6; font-weight: bold; }
+  .grant  { color: #f44; font-weight: bold; }
+  .expect { color: #cc9; font-weight: bold; }
+  .warn   { color: #fb6; font-weight: bold; }
+  .info   { color: #cc9; }
+  pre { background: #000; padding: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; max-height: 200px; }
+  button { padding: 8px 14px; font-size: 14px; margin: 4px 2px; }
+</style>
+</head>
+<body>
+<h1>Private Methods Probe <span class="origin" id="origin"></span></h1>
+
+<div id="env-banner" class="banner gray">анализ окружения: жду MAX Bridge…</div>
+<div id="mask-banner" class="banner gray">маска не промерена</div>
+
+<div><button id="run">▶ Проверить все приватные методы</button></div>
+
+<table id="results">
+  <thead><tr><th>Бит</th><th>Метод</th><th>Статус</th><th>Детали</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<div style="margin-top:6px; color:#9ab">
+  Как читать: <b>✅ ЗАПРЕЩЁН</b> — пришёл unsupported_method, бита в маске нет.
+  <b>⛔ ДОСТУПЕН</b> — метод прошёл маску-гейт и ответил. <b>⚠️ ПРОШЁЛ ГЕЙТ</b> — deny не пришёл
+  (гейт пройден; метод может открыть нативный флоу — закрой его). Проба решает f-009:
+  для бота НСПК PRD требует маску <b>32</b> (только бит 5 = WebAppAntifraud).
+</div>
+<pre id="raw">raw events появятся здесь…</pre>
+
+<script>
+/* ============================================================================
+ * Private Methods Probe (ONEME-77133, MR !10299 @ 93ada21281)
+ *
+ * Порядок: (1) официальный MAX Bridge из <head> → window.WebApp,
+ * (2) хук sendEvent in-place поверх бриджа, (3) проба ВСЕХ 6 приватных методов
+ * через window.PrivateWebViewHandler.postEvent(name, '{"requestId":"…"}').
+ *
+ * Логика вердикта по каждому методу (JsBridge.execute, MR !10299):
+ *   бита нет в маске  → ГАРАНТИРОВАННЫЙ и быстрый ответ unsupported_method (deny)
+ *   бит есть          → delegate.process(): либо ответ события, либо нативный флоу,
+ *                       либо молчаливый дроп при битом payload (f-014)
+ *   ⇒ «deny не пришёл» = маска-гейт ПРОЙДЕН = бит выдан. Этого достаточно,
+ *     чтобы реконструировать фактическую маску бота без чтения PMS.
+ *
+ * Биты (WebAppPrivateBridgeAccessConfig.kt, MR !10299):
+ *   0 VerifyMobileId · 1 CreateTrustedDevice · 2 VerifyTrustedDevice ·
+ *   3 CreateWebAuthnCredential · 4 GetWebAuthnAssertion · 5 Antifraud
+ * ==========================================================================*/
+
+const METHODS = [
+  { bit: 0, jsName: 'WebAppVerifyMobileId' },
+  { bit: 1, jsName: 'WebAppCreateTrustedDevice' },
+  { bit: 2, jsName: 'WebAppVerifyTrustedDevice' },
+  { bit: 3, jsName: 'WebAppCreateWebAuthnCredential' },
+  { bit: 4, jsName: 'WebAppGetWebAuthnAssertion' },
+  { bit: 5, jsName: 'WebAppAntifraud' },
+];
+
+const PRIV = () => window.PrivateWebViewHandler;
+
+const bridgeState = { loaded: false, platform: null, version: null, deviceName: null, startParam: null };
+
+// ---- 1. ждём официальный бридж ---------------------------------------------
+function waitForBridge(timeoutMs = 5000) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      const wa = window.WebApp;
+      if (wa && typeof wa === 'object' && (typeof wa.platform === 'string' || typeof wa.initData !== 'undefined')) {
+        clearInterval(iv); resolve(true);
+      } else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); resolve(false); }
+    }, 50);
+  });
+}
+
+// ---- 2. хук sendEvent in-place (бридж сохраняет свои поля) ------------------
+function installHooks() {
+  window.__bridgeEvents = window.__bridgeEvents || [];
+  const capture = (channel, name, data) => {
+    window.__bridgeEvents.push({ channel, name: String(name), data: String(data), t: Date.now() });
+    renderRaw();
+  };
+  for (const objName of ['WebApp', 'PrivateWebApp']) {
+    const existing = window[objName];
+    if (existing && typeof existing.sendEvent === 'function') {
+      const orig = existing.sendEvent.bind(existing);
+      existing.sendEvent = function (name, data) {
+        capture(objName, name, data);
+        try { orig(name, data); } catch (e) {}
+      };
+    } else {
+      window[objName] = Object.assign({}, existing || {}, {
+        sendEvent: function (name, data) { capture(objName, name, data); }
+      });
+    }
+  }
+}
+
+// ---- вывод ------------------------------------------------------------------
+function renderRaw() {
+  document.getElementById('raw').textContent = window.__bridgeEvents
+    .slice(-30).map(e => `[${e.channel}] ${e.name}\n  ${e.data}`).join('\n\n');
+}
+function setBanner(id, cls, html) {
+  const el = document.getElementById(id);
+  el.className = 'banner ' + cls;
+  el.innerHTML = html;
+}
+function addRow(cells) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = cells.map(c => `<td>${c}</td>`).join('');
+  document.getElementById('results').querySelector('tbody').appendChild(tr);
+}
+const DENY = e => e && e.name === 'unsupported_method';
+function waitFor(pred, timeoutMs = 3500) {
+  return new Promise(resolve => {
+    const start = Date.now();
+    const iv = setInterval(() => {
+      const hit = window.__bridgeEvents.find(pred);
+      if (hit) { clearInterval(iv); resolve(hit); }
+      else if (Date.now() - start > timeoutMs) { clearInterval(iv); resolve(null); }
+    }, 60);
+  });
+}
+
+// ---- баннер окружения -------------------------------------------------------
+function envBanner() {
+  const b = bridgeState;
+  const nativeEnv = typeof window.WebViewHandler !== 'undefined' || typeof window.AndroidPerf !== 'undefined';
+  if (!b.loaded && !nativeEnv) {
+    setBanner('env-banner', 'gray',
+      `⚠️ <b>СРЕДА НЕ ПОДТВЕРЖДЕНА</b>: MAX Bridge не загрузился, нативных интерфейсов нет — ` +
+      `это НЕ webapp-webview MAX. Открой из MAX Android: кнопка мини-аппа в чате бота ` +
+      `или диплинк https://max.ru/&lt;botName&gt;?startapp`);
+    return false;
+  }
+  if (b.loaded && b.platform && b.platform !== 'android') {
+    setBanner('env-banner', 'gray',
+      `⚠️ MAX-клиент подтверждён (platform=<b>${b.platform}</b>), но приватный бридж — только Android. Открой из MAX Android.`);
+    return false;
+  }
+  if (b.loaded && b.platform === 'android' && !nativeEnv) {
+    setBanner('env-banner', 'gray',
+      `⚠️ platform=android, но нативных интерфейсов нет — страница открыта вне webapp-экрана (запусти через кнопку мини-аппа).`);
+    return false;
+  }
+  setBanner('env-banner', 'green',
+    `🟢 Валидная среда: MAX Android webapp. Bridge: platform=<b>${b.platform}</b>, MAX ${b.version || '?'}, ` +
+    `${b.deviceName || ''}${b.startParam ? ', start_param=' + b.startParam : ''}. ` +
+    `PrivateWebViewHandler=<b>${typeof PRIV()}</b>, WebViewHandler=<b>${typeof window.WebViewHandler}</b>`);
+  return true;
+}
+
+// ---- проба одного метода ----------------------------------------------------
+async function probeMethod(m) {
+  const rid = `probe-${m.bit}-${Date.now()}`;
+  PRIV().postEvent(m.jsName, JSON.stringify({ requestId: rid }));
+  const resp = await waitFor(e => e.channel === 'PrivateWebApp' && e.data.indexOf(rid) !== -1, 3500);
+  if (resp && DENY(resp)) return { verdict: 'deny', resp };
+  if (resp) return { verdict: 'responded', resp };
+  return { verdict: 'gate-passed-no-response', resp: null };
+}
+
+// ---- пробой всех методов + реконструкция маски ------------------------------
+async function probeAll() {
+  document.getElementById('results').querySelector('tbody').innerHTML = '';
+  setBanner('mask-banner', 'gray', 'промеряю методы…');
+
+  if (!envBanner()) { setBanner('mask-banner', 'gray', 'проба отменена: среда не валидна'); return; }
+  if (typeof PRIV() === 'undefined') {
+    setBanner('mask-banner', 'green',
+      `🟢 <b>Приватный хендлер не инжектирован</b> — у бота нет ни одного приватного бита (маска 0, fail-closed). ` +
+      `Пробовать нечего: все 6 методов недостижимы из JS (f-001 ✅).`);
+    return;
+  }
+
+  let mask = 0;
+  const granted = [];
+
+  for (const m of METHODS) {
+    const r = await probeMethod(m);
+    if (r.verdict === 'deny') {
+      addRow([m.bit, m.jsName,
+        '<span class="ok">✅ ЗАПРЕЩЁН</span>',
+        'unsupported_method → бита в маске нет']);
+    } else {
+      mask |= (1 << m.bit);
+      granted.push(m.jsName);
+      if (m.bit === 5) {
+        addRow([m.bit, m.jsName,
+          '<span class="expect">⛔ ДОСТУПЕН (ожидаемо)</span>',
+          'бит 5 выдан — метод прошёл маску-гейт. Ответ: ' +
+            (r.resp ? r.resp.name + ' ' + r.resp.data.slice(0, 150) : 'нет немедленного ответа (флоу/дроп)')]);
+      } else if (r.verdict === 'responded') {
+        addRow([m.bit, m.jsName,
+          '<span class="grant">⛔ ДОСТУПЕН — over-grant</span>',
+          'бит ' + m.bit + ' в маске бота! Ответ: ' + r.resp.name + ' ' + r.resp.data.slice(0, 150) +
+          ' → нарушение PRD «доступ к WebAppAntifraud не открывает другие приватные методы» (f-009)']);
+      } else {
+        addRow([m.bit, m.jsName,
+          '<span class="warn">⚠️ ПРОШЁЛ ГЕЙТ</span>',
+          'deny не пришёл за 3.5с → маска-гейт ПРОЙДЕН, бит ' + m.bit + ' выдан (over-grant, f-009). ' +
+          'Метод мог открыть нативный флоу — закрой его; немедленного ответа нет (контракт/дроп).']);
+      }
+    }
+  }
+
+  // ---- вердикт по маске ----------------------------------------------------
+  const bin = mask.toString(2).padStart(6, '0').split('').reverse().join('');
+  const nspkExpected = (mask === 32);
+  if (mask === 0) {
+    setBanner('mask-banner', 'green',
+      `🟢 <b>Реконструированная маска: 0</b> (ни одного бита) — не должно происходить при инжектированном хендлере; проверь cold-start.`);
+  } else if (nspkExpected) {
+    setBanner('mask-banner', 'green',
+      `🟢 <b>Реконструированная маска: 32</b> (0b100000, только бит 5) — доступен только WebAppAntifraud. ` +
+      `Требование PRD «доступ к WebAppAntifraud не открывает другие приватные методы» выполняется → <b>f-009 снята</b>.`);
+  } else {
+    const extra = granted.filter(n => n !== 'WebAppAntifraud');
+    setBanner('mask-banner', 'red',
+      `🔴 <b>Реконструированная маска: ${mask}</b> (0b${bin}, биты справа-налево от 0) — доступны: ${granted.join(', ')}. ` +
+      `<b>Over-grant подтверждён (f-009)</b>: лишние методы — ${extra.join(', ')}. ` +
+      `Нарушение PRD «доступ к WebAppAntifraud не открывает другие приватные методы». ` +
+      `Если это бот НСПК (4810464) — правь webapp-pr-v2 на 32 и заводи регресс.`);
+  }
+}
+
+document.getElementById('origin').textContent = ' @ ' + location.origin;
+document.getElementById('run').onclick = () => probeAll();
+window.addEventListener('load', async () => {
+  bridgeState.loaded = await waitForBridge();
+  try {
+    const wa = window.WebApp;
+    if (bridgeState.loaded && wa) {
+      bridgeState.platform = typeof wa.platform === 'string' ? wa.platform : null;
+      bridgeState.version = typeof wa.version === 'string' ? wa.version : null;
+      bridgeState.deviceName = typeof wa.deviceName === 'string' ? wa.deviceName : null;
+      bridgeState.startParam = wa.initDataUnsafe && wa.initDataUnsafe.start_param ? String(wa.initDataUnsafe.start_param) : null;
+    }
+  } catch (e) {}
+  installHooks();
+  envBanner();
+});
+</script>
+</body>
+</html>
