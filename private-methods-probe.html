@@ -176,7 +176,11 @@ function envBanner() {
 // ---- проба одного метода ----------------------------------------------------
 async function probeMethod(m) {
   const rid = `probe-${m.bit}-${Date.now()}`;
-  PRIV().postEvent(m.jsName, JSON.stringify({ requestId: rid }));
+  const payload = JSON.stringify({ requestId: rid });
+  // логируем и исходящий вызов, чтобы raw показывал оба направления
+  window.__bridgeEvents.push({ channel: 'JS→натив', name: m.jsName, data: payload, t: Date.now() });
+  renderRaw();
+  PRIV().postEvent(m.jsName, payload);
   const resp = await waitFor(e => e.channel === 'PrivateWebApp' && e.data.indexOf(rid) !== -1, 3500);
   if (resp && DENY(resp)) return { verdict: 'deny', resp };
   if (resp) return { verdict: 'responded', resp };
